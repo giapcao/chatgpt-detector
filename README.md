@@ -64,6 +64,12 @@ OpenAPI schema có tại:
 http://localhost:8000/openapi.json
 ```
 
+## CI/CD
+
+Project có GitHub Actions để build/push image lên GHCR, gửi Discord notification,
+và deploy lên VPS qua SSH. Xem chi tiết cấu hình secrets trong
+[`DEPLOYMENT_GUIDE.md`](DEPLOYMENT_GUIDE.md).
+
 ## Lưu ý
 
 AI-generated text detector không nên được dùng như bằng chứng tuyệt đối. Kết quả
