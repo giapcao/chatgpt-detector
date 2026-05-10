@@ -1,0 +1,190 @@
+name: Prod - Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Docker image tag to deploy, for example prod-latest or a commit SHA"
+        required: true
+        default: prod-latest
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: prod-deploy
+  cancel-in-progress: true
+
+env:
+  GHCR_REGISTRY: ghcr.io
+  CONTAINER_NAME: ai-detector-api-prod
+  ENV_FILE_NAME: ai-detector-api-prod.env
+  DEFAULT_DEPLOY_PATH: /opt/ai-detector-api/prod
+  DOCKER_PORTS: "-p 8000:8000"
+  DOCKER_NETWORKS: ai-detector-prod-network
+  HF_CACHE_VOLUME: ai-detector-prod-hf-cache
+  DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+
+jobs:
+  deploy:
+    name: Deploy production image
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve image repository
+        id: image
+        shell: bash
+        run: |
+          repo="${GHCR_REGISTRY}/${GITHUB_REPOSITORY,,}"
+          echo "repo=${repo}" >> "$GITHUB_OUTPUT"
+          echo "image=${repo}:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+
+      - name: Start ssh-agent and add VPS key
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.VPS_SSH_KEY_PROD }}
+
+      - name: Prepare production env file
+        env:
+          ENV_FILE_CONTENT_PROD: ${{ secrets.ENV_FILE_CONTENT_PROD }}
+        shell: bash
+        run: |
+          env_file_path="${RUNNER_TEMP}/${ENV_FILE_NAME}"
+          cat > "$env_file_path" <<'ENV_DEFAULTS'
+          OMP_NUM_THREADS=4
+          MKL_NUM_THREADS=4
+          TOKENIZERS_PARALLELISM=false
+          HF_HOME=/app/.cache/huggingface
+          ENV_DEFAULTS
+
+          if [ -n "${ENV_FILE_CONTENT_PROD:-}" ]; then
+            printf '\n%s\n' "$ENV_FILE_CONTENT_PROD" >> "$env_file_path"
+          fi
+
+          echo "ENV_FILE_PATH=${env_file_path}" >> "$GITHUB_ENV"
+
+      - name: Deploy to production VPS
+        env:
+          IMAGE_REPO: ${{ steps.image.outputs.repo }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          VPS_HOST: ${{ secrets.VPS_HOST_PROD }}
+          VPS_USER: ${{ secrets.VPS_USER_PROD }}
+          VPS_SSH_PORT: ${{ secrets.VPS_SSH_PORT_PROD || '22' }}
+          VPS_APP_DIR_PROD: ${{ secrets.VPS_APP_DIR_PROD }}
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME_PROD || github.actor }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN_PROD || secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -z "$VPS_HOST" ] || [ -z "$VPS_USER" ]; then
+            echo "Missing one or more required secrets: VPS_HOST_PROD, VPS_USER_PROD" >&2
+            exit 1
+          fi
+
+          deploy_path="${VPS_APP_DIR_PROD:-$DEFAULT_DEPLOY_PATH}"
+
+          mkdir -p "$HOME/.ssh"
+          ssh-keyscan -p "$VPS_SSH_PORT" -H "$VPS_HOST" >> "$HOME/.ssh/known_hosts"
+          scp -P "$VPS_SSH_PORT" "$ENV_FILE_PATH" "$VPS_USER@$VPS_HOST:/tmp/$ENV_FILE_NAME"
+
+          ssh -p "$VPS_SSH_PORT" "$VPS_USER@$VPS_HOST" \
+            "IMAGE_REPO='$IMAGE_REPO' IMAGE_TAG='$IMAGE_TAG' CONTAINER_NAME='$CONTAINER_NAME' ENV_FILE_NAME='$ENV_FILE_NAME' DEPLOY_PATH='$deploy_path' DOCKER_PORTS='$DOCKER_PORTS' DOCKER_NETWORKS='$DOCKER_NETWORKS' HF_CACHE_VOLUME='$HF_CACHE_VOLUME' GHCR_REGISTRY='$GHCR_REGISTRY' GHCR_USERNAME='$GHCR_USERNAME' GHCR_TOKEN='$GHCR_TOKEN' bash -s" <<'REMOTE'
+          set -euo pipefail
+
+          echo "Deploying ${CONTAINER_NAME} to production VPS"
+
+          if docker ps >/dev/null 2>&1; then
+            DOCKER="docker"
+          elif sudo -n docker ps >/dev/null 2>&1; then
+            DOCKER="sudo docker"
+          else
+            echo "Docker is not available for this user." >&2
+            exit 1
+          fi
+
+          $DOCKER volume create "$HF_CACHE_VOLUME" >/dev/null
+
+          mkdir -p "$DEPLOY_PATH"
+          mv "/tmp/$ENV_FILE_NAME" "$DEPLOY_PATH/$ENV_FILE_NAME"
+          chmod 600 "$DEPLOY_PATH/$ENV_FILE_NAME"
+
+          if [ -n "${GHCR_USERNAME:-}" ] && [ -n "${GHCR_TOKEN:-}" ]; then
+            echo "$GHCR_TOKEN" | $DOCKER login "$GHCR_REGISTRY" -u "$GHCR_USERNAME" --password-stdin
+          fi
+
+          $DOCKER pull "${IMAGE_REPO}:${IMAGE_TAG}"
+
+          if $DOCKER ps -q -f "name=^/${CONTAINER_NAME}$" | grep -q .; then
+            echo "Stopping existing container gracefully"
+            $DOCKER stop "$CONTAINER_NAME"
+          fi
+
+          $DOCKER rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+
+          PORTS_ARG="$(echo "$DOCKER_PORTS" | xargs)"
+          if [ -n "$PORTS_ARG" ]; then
+            read -r -a PORTS_ARRAY <<< "$PORTS_ARG"
+          else
+            PORTS_ARRAY=()
+          fi
+
+          $DOCKER create \
+            --name "$CONTAINER_NAME" \
+            --restart unless-stopped \
+            --env-file "$DEPLOY_PATH/$ENV_FILE_NAME" \
+            -v "$HF_CACHE_VOLUME:/app/.cache/huggingface" \
+            "${PORTS_ARRAY[@]}" \
+            "${IMAGE_REPO}:${IMAGE_TAG}" >/dev/null
+
+          read -r -a NETWORKS_ARRAY <<< "$DOCKER_NETWORKS"
+          for network in "${NETWORKS_ARRAY[@]}"; do
+            [ -n "$network" ] || continue
+            $DOCKER network inspect "$network" >/dev/null 2>&1 || $DOCKER network create "$network" >/dev/null
+            $DOCKER network connect "$network" "$CONTAINER_NAME" >/dev/null 2>&1 || true
+          done
+
+          $DOCKER start "$CONTAINER_NAME"
+          $DOCKER image prune -f
+          rm -f "/tmp/$ENV_FILE_NAME" || true
+          REMOTE
+
+      - name: Notify Discord
+        if: ${{ always() && env.DISCORD_WEBHOOK_URL != '' }}
+        continue-on-error: true
+        env:
+          JOB_STATUS: ${{ job.status }}
+          IMAGE: ${{ steps.image.outputs.image }}
+        shell: bash
+        run: |
+          if [ "$JOB_STATUS" = "success" ]; then
+            color=3066993
+            title="Prod deploy succeeded"
+          elif [ "$JOB_STATUS" = "failure" ]; then
+            color=15158332
+            title="Prod deploy failed"
+          else
+            color=10070709
+            title="Prod deploy status: ${JOB_STATUS}"
+          fi
+
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          payload="$(jq -nc \
+            --arg title "$title" \
+            --arg url "$run_url" \
+            --arg image "$IMAGE" \
+            --argjson color "$color" \
+            '{
+              username: "GitHub Actions",
+              embeds: [{
+                title: $title,
+                url: $url,
+                color: $color,
+                fields: [
+                  {name: "Environment", value: "prod", inline: true},
+                  {name: "Image", value: $image, inline: false}
+                ]
+              }]
+            }')"
+          curl -fsS -H "Content-Type: application/json" -d "$payload" "$DISCORD_WEBHOOK_URL"

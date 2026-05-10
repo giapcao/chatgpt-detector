@@ -67,7 +67,8 @@ http://localhost:8000/openapi.json
 ## CI/CD
 
 Project có GitHub Actions để build/push image lên GHCR, gửi Discord notification,
-và deploy lên VPS qua SSH. Xem chi tiết cấu hình secrets trong
+deploy lên VPS qua SSH, và có flow production build/deploy thủ công theo Git tag.
+Xem chi tiết cấu hình secrets trong
 [`DEPLOYMENT_GUIDE.md`](DEPLOYMENT_GUIDE.md).
 
 ## Lưu ý

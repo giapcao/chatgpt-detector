@@ -19,6 +19,17 @@ lên VPS qua SSH.
   - SSH vào VPS, tạo `docker-compose.yml` runtime dùng image GHCR, pull image,
     rồi chạy container.
 
+- `.github/workflows/prod-build.yml`
+  - Chạy thủ công cho production.
+  - Checkout đúng `git_tag`, build Docker image, push lên GHCR.
+  - Push 2 tag: tag bạn nhập trong `image_tag` hoặc commit SHA, và
+    `prod-latest`.
+
+- `.github/workflows/prod-deploy.yml`
+  - Chạy thủ công cho production.
+  - Nhận `image_tag`, pull image từ GHCR, rồi thay container production trên VPS.
+  - Dùng Docker volume `ai-detector-prod-hf-cache` để cache model Hugging Face.
+
 ## GitHub Repository Settings
 
 Vào GitHub repository:
@@ -36,7 +47,7 @@ cần tạo token riêng cho bước build.
 
 Vào `Settings` -> `Secrets and variables` -> `Actions` -> `New repository secret`.
 
-### Required for Discord notify
+### Optional for Discord notify
 
 `DISCORD_WEBHOOK_URL`
 
@@ -110,6 +121,101 @@ GitHub Personal Access Token dùng để VPS pull private GHCR image. Với clas
 token, cấp scope `read:packages`. Nếu package public thì có thể không cần set
 `GHCR_USERNAME` và `GHCR_TOKEN`.
 
+## Production Secrets
+
+Các workflow `prod-build.yml` và `prod-deploy.yml` dùng các secret production
+riêng sau.
+
+### Optional for prod build
+
+`DISCORD_WEBHOOK_URL`
+
+Webhook Discord để nhận thông báo build/deploy. Nếu không set, workflow vẫn chạy
+nhưng bỏ qua bước notify.
+
+### Required for prod deploy
+
+`VPS_HOST_PROD`
+
+IP hoặc domain VPS production.
+
+`VPS_USER_PROD`
+
+User SSH deploy production.
+
+`VPS_SSH_KEY_PROD`
+
+Private SSH key dùng để GitHub Actions SSH vào production VPS. Public key tương
+ứng phải nằm trong `~/.ssh/authorized_keys` của `VPS_USER_PROD`.
+
+### Optional for prod deploy
+
+`VPS_SSH_PORT_PROD`
+
+SSH port production. Nếu không set, workflow dùng `22`.
+
+`VPS_APP_DIR_PROD`
+
+Thư mục deploy production. Nếu không set, workflow dùng:
+
+```text
+/opt/ai-detector-api/prod
+```
+
+Nếu dùng user không phải `root`, hãy tạo trước thư mục này và cấp quyền cho user
+deploy:
+
+```bash
+sudo mkdir -p /opt/ai-detector-api/prod
+sudo chown deploy:deploy /opt/ai-detector-api/prod
+```
+
+`ENV_FILE_CONTENT_PROD`
+
+Nội dung env file append thêm vào env mặc định của container. Có thể để trống.
+Nếu muốn set đầy đủ, dùng format:
+
+```env
+OMP_NUM_THREADS=4
+MKL_NUM_THREADS=4
+TOKENIZERS_PARALLELISM=false
+HF_HOME=/app/.cache/huggingface
+```
+
+`GHCR_USERNAME_PROD`
+
+GitHub username dùng để VPS login GHCR. Nếu không set, workflow dùng
+`github.actor`.
+
+`GHCR_TOKEN_PROD`
+
+Token để VPS pull private GHCR image. Nếu không set, workflow thử dùng
+`GITHUB_TOKEN`. Với private package, nên tạo Personal Access Token có scope
+`read:packages` và set vào secret này.
+
+## Production Release Flow
+
+1. Tạo git tag từ commit muốn release:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+2. Vào GitHub `Actions` -> `Prod - Build and Push Image`.
+3. Chọn `Run workflow`.
+4. Nhập `git_tag`, ví dụ `v1.0.0`.
+5. Nhập `image_tag` nếu muốn, ví dụ `v1.0.0`. Nếu để trống, workflow dùng commit
+   SHA ngắn.
+6. Sau khi build thành công, vào `Actions` -> `Prod - Deploy`.
+7. Chạy deploy với `image_tag`, ví dụ `v1.0.0` hoặc `prod-latest`.
+
+Container production mặc định bind port:
+
+```text
+0.0.0.0:8000 -> container:8000
+```
+
 ## VPS Requirements
 
 VPS cần có:
@@ -137,6 +243,7 @@ Workflow push image theo dạng:
 ghcr.io/<owner>/<repo>:latest
 ghcr.io/<owner>/<repo>:main
 ghcr.io/<owner>/<repo>:sha-xxxxxxx
+ghcr.io/<owner>/<repo>:prod-latest
 ```
 
 Tên image được lower-case tự động vì Docker image name không chấp nhận chữ hoa.
